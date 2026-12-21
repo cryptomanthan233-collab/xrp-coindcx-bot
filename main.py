@@ -1,4 +1,3 @@
-
 import os
 import time
 import json
@@ -29,13 +28,19 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 IST = timezone(timedelta(hours=5, minutes=30))
 app = Flask(__name__)
 
-# Live Session Accuracy Tracker
-SESSION_STATS = {"wins": 0, "total": 0, "last_signal": None}
+# Separate Accuracy Trackers: All 15m Predictions vs High-Accuracy A+ Trades
+SESSION_STATS = {
+    "all_wins": 0,
+    "all_total": 0,
+    "aplus_wins": 0,
+    "aplus_total": 0,
+    "last_signal": None,
+}
 
 
 @app.route("/")
 def health_check():
-    return "CoinDCX XRP Futures Pro 15m AI Bot (v2) is running!", 200
+    return "CoinDCX XRP Futures Pro 15m AI Bot (v3 Anti-Trap) is running!", 200
 
 
 # ================= COINDCX FUTURES DATA =================
@@ -68,7 +73,6 @@ def fetch_coindcx_futures_candles(pair=PAIR, resolution="5", lookback_hours=12):
 
 
 def fetch_coindcx_live_prices():
-    """Ek hi call mein XRP aur BTC dono ka CoinDCX Futures live price lata hai."""
     result = {}
     try:
         url = "https://public.coindcx.com/market_data/v3/current_prices/futures/rt"
@@ -91,7 +95,6 @@ def fetch_coindcx_live_prices():
 
 
 def fetch_coindcx_futures_usdt_inr():
-    """CoinDCX Futures ka real-time INR margin conversion rate (Spot rate nahi)."""
     if FIXED_USDT_INR is not None:
         return float(FIXED_USDT_INR)
 
@@ -150,7 +153,6 @@ def add_indicators(df):
     ], axis=1).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
 
-    # ADX (14) - sideways vs trending strength
     up_move = df["high"].diff()
     down_move = -df["low"].diff()
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -161,12 +163,9 @@ def add_indicators(df):
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(15.0)
 
-    # Rolling 4-hour VWAP (48 bars on 5m)
     tp = (df["high"] + df["low"] + df["close"]) / 3.0
     vol_sum = df["volume"].rolling(48, min_periods=1).sum().replace(0, np.nan)
     df["vwap"] = ((tp * df["volume"]).rolling(48, min_periods=1).sum() / vol_sum).fillna(df["close"])
-
-    df["vol_avg"] = df["volume"].rolling(20, min_periods=1).mean()
     return df
 
 
@@ -222,7 +221,6 @@ def detect_active_fvg(df, current_price, lookback=25):
 
 
 def analyze_1m_pressure(df_1m):
-    """Pichle 10 minute ka live buying vs selling volume pressure nikalta hai."""
     recent = df_1m.tail(10)
     buy_vol = float(recent.loc[recent["close"] >= recent["open"], "volume"].sum())
     sell_vol = float(recent.loc[recent["close"] < recent["open"], "volume"].sum())
@@ -242,7 +240,6 @@ def analyze_1m_pressure(df_1m):
 
 
 def analyze_btc_leader(btc_live_price=None):
-    """CoinDCX par BTC Futures ka live 5m momentum check karta hai."""
     try:
         df_btc = add_indicators(fetch_coindcx_futures_candles(BTC_PAIR, resolution="5", lookback_hours=6))
         c = df_btc.iloc[-1]
@@ -262,23 +259,6 @@ def analyze_btc_leader(btc_live_price=None):
         return {"bias": "FLAT", "chg_15m": 0.0, "rsi": 50.0}
 
 
-def detect_wick_rejection(df_5m, live_price, support, resistance):
-    """Top par upper-wick rejection ya bottom par lower-wick bounce pakadta hai."""
-    c = df_5m.iloc[-2]  # Last closed 5m candle
-    body = abs(c["close"] - c["open"])
-    upper_wick = c["high"] - max(c["close"], c["open"])
-    lower_wick = min(c["close"], c["open"]) - c["low"]
-
-    near_res = resistance > 0 and ((resistance - live_price) / live_price) <= 0.0025
-    near_sup = support > 0 and ((live_price - support) / live_price) <= 0.0025
-
-    if near_res and upper_wick > max(body * 1.6, c["atr"] * 0.35):
-        return "BEARISH_REJECTION_AT_RES"
-    if near_sup and lower_wick > max(body * 1.6, c["atr"] * 0.35):
-        return "BULLISH_BOUNCE_AT_SUP"
-    return "NONE"
-
-
 def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     c5 = df_5m.iloc[-1]
     p5 = df_5m.iloc[-2]
@@ -289,47 +269,55 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     nearest_sup = max(sup_5m, sup_15m) if sup_15m < live_price else sup_5m
     nearest_res = min(res_5m, res_15m) if res_15m > live_price else res_5m
 
+    # Distance to S/R (Anti-Trap check)
+    dist_to_res_pct = ((nearest_res - live_price) / live_price) * 100.0 if nearest_res > live_price else 0.0
+    dist_to_sup_pct = ((live_price - nearest_sup) / live_price) * 100.0 if nearest_sup < live_price else 0.0
+
+    # 30-Minute Range Check (Dead Sideways Chop Detector)
+    last_6_5m = df_5m.tail(6)
+    range_30m_pct = ((float(last_6_5m["high"].max()) - float(last_6_5m["low"].min())) / live_price) * 100.0
+    is_tight_chop = range_30m_pct < 0.28
+
     bull_fvg, bear_fvg, fvg_bias = detect_active_fvg(df_5m, live_price)
     flow_1m = analyze_1m_pressure(df_1m)
-    wick_signal = detect_wick_rejection(df_5m, live_price, nearest_sup, nearest_res)
 
     bull_score = 0.0
     bear_score = 0.0
 
-    # 1. 5M Trend + VWAP (Max 3 pts)
-    if c5["ema9"] > c5["ema21"]:
-        bull_score += 1.5
+    # 1. 15M Structure Trend (Heavy weight - counter-trend fakeouts rokne ke liye)
+    trend_15m = "UP" if c15["ema9"] > c15["ema21"] else "DOWN"
+    if trend_15m == "UP":
+        bull_score += 2.5
     else:
-        bear_score += 1.5
+        bear_score += 2.5
 
+    # 2. 5M VWAP + EMA Trend
     vwap_pos = "ABOVE" if live_price >= c5["vwap"] else "BELOW"
     if vwap_pos == "ABOVE":
         bull_score += 1.5
     else:
         bear_score += 1.5
 
-    # 2. 1M Immediate Orderflow & Momentum (Max 3 pts)
-    if flow_1m["ema_1m_dir"] == "UP":
+    if c5["ema9"] > c5["ema21"]:
         bull_score += 1.5
     else:
         bear_score += 1.5
 
-    if flow_1m["buy_pressure_pct"] >= 56.0:
-        bull_score += 1.5
-    elif flow_1m["buy_pressure_pct"] <= 44.0:
-        bear_score += 1.5
-
-    # 3. 15M Structure Bias (Max 2 pts - slow 1H ki jagah)
-    trend_15m = "UP" if c15["ema9"] > c15["ema21"] else "DOWN"
-    if trend_15m == "UP":
+    # 3. 1M Orderflow Pressure
+    if flow_1m["buy_pressure_pct"] >= 58.0:
         bull_score += 2.0
-    else:
+    elif flow_1m["buy_pressure_pct"] <= 42.0:
         bear_score += 2.0
 
-    # 4. 5M Momentum: RSI + MACD Hist Acceleration (Max 2 pts)
-    if c5["rsi"] >= 52:
+    if flow_1m["ema_1m_dir"] == "UP":
         bull_score += 1.0
-    elif c5["rsi"] <= 48:
+    else:
+        bear_score += 1.0
+
+    # 4. 5M RSI & MACD Momentum
+    if c5["rsi"] >= 53:
+        bull_score += 1.0
+    elif c5["rsi"] <= 47:
         bear_score += 1.0
 
     if c5["macd_hist"] > p5["macd_hist"]:
@@ -337,42 +325,39 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     else:
         bear_score += 1.0
 
-    # 5. Live BTC Leader Correlation (Max 2 pts)
+    # 5. Live BTC Momentum
     if btc_info["bias"] == "UP":
         bull_score += 2.0
     elif btc_info["bias"] == "DOWN":
         bear_score += 2.0
 
-    # 6. FVG & S/R Wick Reaction (Max 2 pts)
+    # 6. FVG Context
     if "BULLISH" in fvg_bias:
         bull_score += 1.0
     elif "BEARISH" in fvg_bias:
         bear_score += 1.0
 
-    if wick_signal == "BULLISH_BOUNCE_AT_SUP":
-        bull_score += 1.5
-    elif wick_signal == "BEARISH_REJECTION_AT_RES":
-        bear_score += 1.5
-
-    # 7. Overbought / Oversold Trap Safeguard
-    trap_note = "None"
-    if c5["rsi"] >= 74 and wick_signal == "BEARISH_REJECTION_AT_RES":
+    # 7. ANTI-TRAP PENALTY: Resistance ke bilkul paas LONG mat lo, Support ke bilkul paas SHORT mat lo
+    trap_warning = "NONE"
+    if dist_to_res_pct <= 0.12 and trend_15m == "DOWN":
         bear_score += 2.5
-        trap_note = "Overbought Rejection at Resistance"
-    elif c5["rsi"] <= 26 and wick_signal == "BULLISH_BOUNCE_AT_SUP":
+        trap_warning = "RESISTANCE_TRAP_IN_DOWNTREND"
+    elif dist_to_sup_pct <= 0.12 and trend_15m == "UP":
         bull_score += 2.5
-        trap_note = "Oversold Bounce at Support"
+        trap_warning = "SUPPORT_BOUNCE_IN_UPTREND"
+    elif dist_to_res_pct <= 0.10:
+        trap_warning = "TOO_CLOSE_TO_RESISTANCE"
+    elif dist_to_sup_pct <= 0.10:
+        trap_warning = "TOO_CLOSE_TO_SUPPORT"
 
-    # Tie-breaker
     if bull_score == bear_score:
-        if flow_1m["buy_pressure_pct"] >= 50:
+        if trend_15m == "UP":
             bull_score += 0.5
         else:
             bear_score += 0.5
 
     tech_dir = "UP" if bull_score > bear_score else "DOWN"
     gap = round(abs(bull_score - bear_score), 1)
-    adx_val = float(c5["adx"])
 
     return {
         "live_price": live_price,
@@ -380,7 +365,9 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
         "bull_score": round(bull_score, 1),
         "bear_score": round(bear_score, 1),
         "score_gap": gap,
-        "adx_5m": round(adx_val, 1),
+        "adx_5m": round(float(c5["adx"]), 1),
+        "range_30m_pct": round(range_30m_pct, 2),
+        "is_tight_chop": is_tight_chop,
         "trend_15m": trend_15m,
         "vwap_5m": float(c5["vwap"]),
         "vwap_pos": vwap_pos,
@@ -391,13 +378,14 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
         "atr_5m": float(c5["atr"]),
         "support": nearest_sup,
         "resistance": nearest_res,
+        "dist_to_sup_pct": round(dist_to_sup_pct, 2),
+        "dist_to_res_pct": round(dist_to_res_pct, 2),
         "bull_fvg": bull_fvg,
         "bear_fvg": bear_fvg,
         "fvg_bias": fvg_bias,
         "flow_1m": flow_1m,
         "btc": btc_info,
-        "wick_signal": wick_signal,
-        "trap_note": trap_note,
+        "trap_warning": trap_warning,
     }
 
 
@@ -407,34 +395,37 @@ def get_gemini_confirmation(snap):
         return {
             "direction": snap["tech_direction"],
             "confidence": 65,
-            "reason": "Technical 1m+5m+15m VWAP aur BTC confluence ke base par signal.",
-            "source": "Technical Only",
+            "reason": "Quant Anti-Trap + VWAP + 15M trend engine ke base par signal.",
+            "source": "Quant Only",
         }
 
     prompt = f"""
-You are an elite crypto futures scalper predicting the NEXT 15 MINUTES directional move of XRPUSDT on CoinDCX.
-Weigh immediate 1m volume pressure, 5m VWAP/RSI/MACD/FVG, 15m structure, and live BTC momentum heavily.
-Watch out for resistance rejections or support bounces.
-You MUST choose either "UP" or "DOWN" (never "WAIT" or "NEUTRAL").
+You are a strict institutional crypto futures scalper predicting the NEXT 15 MINUTES direction of XRPUSDT on CoinDCX.
+CRITICAL RULES:
+1. NEVER chase a LONG right below Resistance (dist_to_res <= 0.12%) when 15M Trend is DOWN — that is a fakeout trap.
+2. NEVER chase a SHORT right on Support (dist_to_sup <= 0.12%) when 1M Buy Pressure > 58% and 15M Trend is UP.
+3. Respect 15M trend + 5M VWAP + 1M orderflow + BTC alignment above everything else.
+4. You MUST output either "UP" or "DOWN".
 
-Live Multi-Timeframe Data:
+Live Futures Data:
 - XRP Futures Price: ${snap['live_price']:.4f}
-- Quant Engine Score: {snap['tech_direction']} (Bull: {snap['bull_score']} vs Bear: {snap['bear_score']})
-- 1M Orderflow: {snap['flow_1m']['buy_pressure_pct']}% Buy Volume | 1M EMA: {snap['flow_1m']['ema_1m_dir']} | Last 5m Change: {snap['flow_1m']['pct_5m_change']}%
-- 5M VWAP: ${snap['vwap_5m']:.4f} (Price is {snap['vwap_pos']} VWAP)
-- 5M EMA9: {snap['ema9_5m']:.4f} | 5M EMA21: {snap['ema21_5m']:.4f} | ADX: {snap['adx_5m']}
-- 5M RSI(14): {snap['rsi_5m']:.1f} | 5M MACD Hist: {snap['macd_hist_5m']:.6f}
+- Quant Bias: {snap['tech_direction']} (Bull: {snap['bull_score']} vs Bear: {snap['bear_score']})
 - 15M Structure Trend: {snap['trend_15m']}
-- Live BTC Leader (5m): {snap['btc']['bias']} (15m chg: {snap['btc']['chg_15m']}%, RSI: {snap['btc']['rsi']})
-- Nearest Support: ${snap['support']:.4f} | Nearest Resistance: ${snap['resistance']:.4f}
-- Active Bull FVG: {snap['bull_fvg']} | Active Bear FVG: {snap['bear_fvg']} ({snap['fvg_bias']})
-- Wick/Trap Check: {snap['wick_signal']} | {snap['trap_note']}
+- 5M VWAP: ${snap['vwap_5m']:.4f} (Price is {snap['vwap_pos']} VWAP)
+- 1M Buy Volume Pressure: {snap['flow_1m']['buy_pressure_pct']}% | 1M EMA: {snap['flow_1m']['ema_1m_dir']}
+- BTC 5m Leader: {snap['btc']['bias']} ({snap['btc']['chg_15m']:+.2f}%)
+- 30-Min Volatility Range: {snap['range_30m_pct']}% (Tight Chop: {snap['is_tight_chop']}) | ADX: {snap['adx_5m']}
+- 5M RSI: {snap['rsi_5m']:.1f} | MACD Hist: {snap['macd_hist_5m']:.6f}
+- Nearest Support: ${snap['support']:.4f} ({snap['dist_to_sup_pct']}% away)
+- Nearest Resistance: ${snap['resistance']:.4f} ({snap['dist_to_res_pct']}% away)
+- Trap Warning: {snap['trap_warning']}
+- FVG (5m): Bull {snap['bull_fvg']} | Bear {snap['bear_fvg']} ({snap['fvg_bias']})
 
 Return ONLY valid JSON:
 {{
   "direction": "UP" or "DOWN",
-  "confidence": integer between 52 and 92,
-  "reason": "1-2 crisp sentences in simple Romanized Hindi explaining 1m pressure, VWAP/FVG, and BTC move"
+  "confidence": integer between 50 and 92,
+  "reason": "1-2 short sentences in simple Romanized Hindi mentioning trend, VWAP/S-R distance, and 1m pressure"
 }}
 """
     try:
@@ -443,7 +434,7 @@ Return ONLY valid JSON:
             model=GEMINI_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.15,
+                temperature=0.1,
                 response_mime_type="application/json",
             ),
         )
@@ -452,23 +443,63 @@ Return ONLY valid JSON:
         return {
             "direction": direction,
             "confidence": int(result.get("confidence", 65)),
-            "reason": str(result.get("reason", "1m pressure, VWAP aur BTC trend ke hisaab se signal.")),
+            "reason": str(result.get("reason", "15m trend, VWAP aur 1m orderflow ke base par signal.")),
             "source": f"Gemini AI ({GEMINI_MODEL})",
         }
     except Exception as e:
         return {
             "direction": snap["tech_direction"],
-            "confidence": 62,
-            "reason": f"Gemini fallback ({type(e).__name__}) - 1m+5m+15m VWAP & BTC engine use hua.",
+            "confidence": 60,
+            "reason": f"Gemini fallback ({type(e).__name__}) - Anti-Trap Quant bias use hua.",
             "source": "Quant Fallback",
         }
+
+
+# ================= STRICT A+ TRADE FILTER =================
+def evaluate_trade_action(final_dir, ai_agrees, snap):
+    reasons_to_skip = []
+
+    if not ai_agrees:
+        reasons_to_skip.append("AI vs Quant mismatch")
+
+    if snap["is_tight_chop"]:
+        reasons_to_skip.append(f"Sideways/Dead Market (30m range {snap['range_30m_pct']}%)")
+
+    if final_dir == "UP":
+        if snap["trend_15m"] != "UP":
+            reasons_to_skip.append("15M Trend DOWN ke khilaaf")
+        if snap["vwap_pos"] != "ABOVE":
+            reasons_to_skip.append("VWAP ke neeche hai")
+        if snap["flow_1m"]["buy_pressure_pct"] < 58.0:
+            reasons_to_skip.append(f"1M Buyers weak ({snap['flow_1m']['buy_pressure_pct']}%)")
+        if snap["btc"]["bias"] == "DOWN":
+            reasons_to_skip.append("BTC gir raha hai")
+        if snap["dist_to_res_pct"] < 0.12:
+            reasons_to_skip.append(f"Resistance bilkul paas ({snap['dist_to_res_pct']}%)")
+    else:
+        if snap["trend_15m"] != "DOWN":
+            reasons_to_skip.append("15M Trend UP ke khilaaf")
+        if snap["vwap_pos"] != "BELOW":
+            reasons_to_skip.append("VWAP ke upar hai")
+        if snap["flow_1m"]["buy_pressure_pct"] > 42.0:
+            reasons_to_skip.append(f"1M Buyers active ({snap['flow_1m']['buy_pressure_pct']}%)")
+        if snap["btc"]["bias"] == "UP":
+            reasons_to_skip.append("BTC upar ja raha hai")
+        if snap["dist_to_sup_pct"] < 0.12:
+            reasons_to_skip.append(f"Support bilkul paas ({snap['dist_to_sup_pct']}%)")
+
+    if not reasons_to_skip and snap["score_gap"] >= 5.0:
+        return True, "TAKE TRADE (A+ HIGH ACCURACY)", "All 4 Filters Aligned"
+
+    skip_note = ", ".join(reasons_to_skip[:2]) if reasons_to_skip else "Low confluence score"
+    return False, f"SKIP / WAIT ({skip_note})", skip_note
 
 
 # ================= ACCURACY TRACKER =================
 def evaluate_previous_signal(df_1m, current_live_usd):
     prev = SESSION_STATS["last_signal"]
     if not prev:
-        return "First Signal (Tracking Started)"
+        return "First Signal (v3 Tracking Started)"
 
     recent = df_1m.tail(15)
     high_15m = float(recent["high"].max())
@@ -486,15 +517,26 @@ def evaluate_previous_signal(df_1m, current_live_usd):
         moved_right = current_live_usd < entry or hit_target
         max_move_pct = ((entry - low_15m) / entry) * 100.0
 
-    SESSION_STATS["total"] += 1
+    SESSION_STATS["all_total"] += 1
     if moved_right:
-        SESSION_STATS["wins"] += 1
-        tag = "RIGHT (Target Hit)" if hit_target else "RIGHT (Move Confirmed)"
-    else:
-        tag = "WRONG (Reversed)"
+        SESSION_STATS["all_wins"] += 1
 
-    acc = (SESSION_STATS["wins"] / SESSION_STATS["total"]) * 100.0
-    return f"{tag} | Peak: {max_move_pct:+.2f}% | Accuracy: {SESSION_STATS['wins']}/{SESSION_STATS['total']} ({acc:.0f}%)"
+    if prev["is_aplus"]:
+        SESSION_STATS["aplus_total"] += 1
+        if moved_right:
+            SESSION_STATS["aplus_wins"] += 1
+
+    tag = "RIGHT (Target Hit)" if hit_target else ("RIGHT" if moved_right else "WRONG")
+    prev_type = "A+" if prev["is_aplus"] else "Skip"
+
+    all_acc = (SESSION_STATS["all_wins"] / SESSION_STATS["all_total"]) * 100.0
+    aplus_txt = (
+        f"{SESSION_STATS['aplus_wins']}/{SESSION_STATS['aplus_total']} "
+        f"({SESSION_STATS['aplus_wins'] / SESSION_STATS['aplus_total'] * 100:.0f}%)"
+        if SESSION_STATS["aplus_total"] > 0
+        else "0/0"
+    )
+    return f"Last ({prev_type}): {tag} ({max_move_pct:+.2f}%) | A+ Acc: {aplus_txt} | All: {all_acc:.0f}%"
 
 
 # ================= SIGNAL BUILDER & TELEGRAM =================
@@ -518,18 +560,10 @@ def generate_signal():
 
     final_dir = ai["direction"]
     ai_agrees = final_dir == snap["tech_direction"]
+    is_aplus, action_label, _ = evaluate_trade_action(final_dir, ai_agrees, snap)
 
-    # Accuracy Grade
-    if ai_agrees and snap["score_gap"] >= 5.5 and snap["adx_5m"] >= 17:
-        grade = "A+ (HIGH ACCURACY SETUP)"
-    elif ai_agrees and snap["score_gap"] >= 3.0:
-        grade = "B (GOOD SETUP)"
-    else:
-        grade = "C (SIDEWAYS / CHHOTA LOT RAKHEIN)"
-
-    # Agle 15 min ka realistic Target & SL
-    expected_move = max(snap["atr_5m"] * 1.5, live_usd * 0.0022)
-    sl_move = max(snap["atr_5m"] * 1.4, live_usd * 0.0020)
+    expected_move = max(snap["atr_5m"] * 1.4, live_usd * 0.0020)
+    sl_move = max(snap["atr_5m"] * 1.3, live_usd * 0.0018)
 
     if final_dir == "UP":
         raw_target = live_usd + expected_move
@@ -542,12 +576,12 @@ def generate_signal():
         sl_usd = live_usd + sl_move
         move_label = "DOWN TREND (SHORT)"
 
-    # Save current signal for next 15m auto-verification
     SESSION_STATS["last_signal"] = {
         "direction": final_dir,
         "entry": live_usd,
         "target": target_usd,
         "sl": sl_usd,
+        "is_aplus": is_aplus,
     }
 
     now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
@@ -555,12 +589,12 @@ def generate_signal():
     bear_fvg_txt = f"${snap['bear_fvg'][0]:.4f}-${snap['bear_fvg'][1]:.4f}" if snap["bear_fvg"] else "None"
 
     return (
-        f"CoinDCX XRP Futures | Pro 15m Signal\n"
+        f"CoinDCX XRP Futures | Pro 15m v3\n"
         f"Time: {now_ist}\n"
-        f"Last 15m Check: {prev_result_line}\n"
+        f"{prev_result_line}\n"
         f"------------------------------------\n"
-        f"Next 15m Move: {move_label}\n"
-        f"Grade: {grade}\n"
+        f"ACTION: {action_label}\n"
+        f"15m Bias: {move_label}\n"
         f"AI Confidence: {ai['confidence']}% ({ai['source']})\n"
         f"------------------------------------\n"
         f"Futures Live: ${live_usd:.4f} | INR {live_usd * futures_usdt_inr:.2f}\n"
@@ -568,11 +602,10 @@ def generate_signal():
         f"Stop-Loss: ${sl_usd:.4f} | INR {sl_usd * futures_usdt_inr:.2f}\n"
         f"Futures Rate: INR {futures_usdt_inr:.2f}/USDT\n"
         f"------------------------------------\n"
-        f"1M Buy Pressure: {snap['flow_1m']['buy_pressure_pct']}% | BTC 5m: {snap['btc']['bias']} ({snap['btc']['chg_15m']:+.2f}%)\n"
+        f"1M Buy: {snap['flow_1m']['buy_pressure_pct']}% | BTC 5m: {snap['btc']['bias']} ({snap['btc']['chg_15m']:+.2f}%)\n"
         f"5M VWAP: ${snap['vwap_5m']:.4f} ({snap['vwap_pos']}) | 15M Trend: {snap['trend_15m']}\n"
-        f"5M RSI: {snap['rsi_5m']:.1f} | ADX: {snap['adx_5m']:.1f}\n"
-        f"Support: ${snap['support']:.4f} (INR {snap['support'] * futures_usdt_inr:.2f})\n"
-        f"Resistance: ${snap['resistance']:.4f} (INR {snap['resistance'] * futures_usdt_inr:.2f})\n"
+        f"30m Range: {snap['range_30m_pct']}% | 5M RSI: {snap['rsi_5m']:.1f} | ADX: {snap['adx_5m']:.1f}\n"
+        f"Support: ${snap['support']:.4f} ({snap['dist_to_sup_pct']}%) | Res: ${snap['resistance']:.4f} ({snap['dist_to_res_pct']}%)\n"
         f"FVG (5m): Bull {bull_fvg_txt} | Bear {bear_fvg_txt}\n"
         f"------------------------------------\n"
         f"AI Reason: {ai['reason']}"
@@ -591,7 +624,7 @@ def send_telegram(message):
 
 
 def bot_loop():
-    print("XRP Futures Pro 15m Signal Loop (v2) start ho gaya hai...", flush=True)
+    print("XRP Futures Pro 15m Signal Loop (v3 Anti-Trap) start ho gaya hai...", flush=True)
     while True:
         start_t = time.time()
         try:
@@ -608,3 +641,4 @@ if __name__ == "__main__":
     worker.start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, use_reloader=False)
+
