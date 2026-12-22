@@ -20,7 +20,8 @@ FIXED_USDT_INR = float(_fixed_inr_env) if _fixed_inr_env else None
 FALLBACK_FUTURES_USDT_INR = 106.0  # CoinDCX Futures INR conversion rate
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+PRIMARY_GEMINI_MODEL = "gemini-3.5-flash-lite"
+BACKUP_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -40,7 +41,7 @@ SESSION_STATS = {
 
 @app.route("/")
 def health_check():
-    return "CoinDCX XRP Futures Pro 15m AI Bot (v3 Anti-Trap) is running!", 200
+    return "CoinDCX XRP Futures Pro 15m AI Bot (v3.1 Auto-Retry) is running!", 200
 
 
 # ================= COINDCX FUTURES DATA =================
@@ -269,11 +270,9 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     nearest_sup = max(sup_5m, sup_15m) if sup_15m < live_price else sup_5m
     nearest_res = min(res_5m, res_15m) if res_15m > live_price else res_5m
 
-    # Distance to S/R (Anti-Trap check)
     dist_to_res_pct = ((nearest_res - live_price) / live_price) * 100.0 if nearest_res > live_price else 0.0
     dist_to_sup_pct = ((live_price - nearest_sup) / live_price) * 100.0 if nearest_sup < live_price else 0.0
 
-    # 30-Minute Range Check (Dead Sideways Chop Detector)
     last_6_5m = df_5m.tail(6)
     range_30m_pct = ((float(last_6_5m["high"].max()) - float(last_6_5m["low"].min())) / live_price) * 100.0
     is_tight_chop = range_30m_pct < 0.28
@@ -284,14 +283,12 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     bull_score = 0.0
     bear_score = 0.0
 
-    # 1. 15M Structure Trend (Heavy weight - counter-trend fakeouts rokne ke liye)
     trend_15m = "UP" if c15["ema9"] > c15["ema21"] else "DOWN"
     if trend_15m == "UP":
         bull_score += 2.5
     else:
         bear_score += 2.5
 
-    # 2. 5M VWAP + EMA Trend
     vwap_pos = "ABOVE" if live_price >= c5["vwap"] else "BELOW"
     if vwap_pos == "ABOVE":
         bull_score += 1.5
@@ -303,7 +300,6 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     else:
         bear_score += 1.5
 
-    # 3. 1M Orderflow Pressure
     if flow_1m["buy_pressure_pct"] >= 58.0:
         bull_score += 2.0
     elif flow_1m["buy_pressure_pct"] <= 42.0:
@@ -314,7 +310,6 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     else:
         bear_score += 1.0
 
-    # 4. 5M RSI & MACD Momentum
     if c5["rsi"] >= 53:
         bull_score += 1.0
     elif c5["rsi"] <= 47:
@@ -325,19 +320,16 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     else:
         bear_score += 1.0
 
-    # 5. Live BTC Momentum
     if btc_info["bias"] == "UP":
         bull_score += 2.0
     elif btc_info["bias"] == "DOWN":
         bear_score += 2.0
 
-    # 6. FVG Context
     if "BULLISH" in fvg_bias:
         bull_score += 1.0
     elif "BEARISH" in fvg_bias:
         bear_score += 1.0
 
-    # 7. ANTI-TRAP PENALTY: Resistance ke bilkul paas LONG mat lo, Support ke bilkul paas SHORT mat lo
     trap_warning = "NONE"
     if dist_to_res_pct <= 0.12 and trend_15m == "DOWN":
         bear_score += 2.5
@@ -389,7 +381,7 @@ def multi_timeframe_analysis(df_1m, df_5m, df_15m, live_price, btc_info):
     }
 
 
-# ================= GEMINI AI CONFIRMATION =================
+# ================= GEMINI AI CONFIRMATION (WITH AUTO-RETRY) =================
 def get_gemini_confirmation(snap):
     if not GEMINI_API_KEY:
         return {
@@ -411,12 +403,7 @@ Live Futures Data:
 - XRP Futures Price: ${snap['live_price']:.4f}
 - Quant Bias: {snap['tech_direction']} (Bull: {snap['bull_score']} vs Bear: {snap['bear_score']})
 - 15M Structure Trend: {snap['trend_15m']}
-- 5M VWAP: ${snap['vwap_5m']:.4f} (Price is {snap['vwap_pos']} VWAP)
-- 1M Buy Volume Pressure: {snap['flow_1m']['buy_pressure_pct']}% | 1M EMA: {snap['flow_1m']['ema_1m_dir']}
-- BTC 5m Leader: {snap['btc']['bias']} ({snap['btc']['chg_15m']:+.2f}%)
-- 30-Min Volatility Range: {snap['range_30m_pct']}% (Tight Chop: {snap['is_tight_chop']}) | ADX: {snap['adx_5m']}
-- 5M RSI: {snap['rsi_5m']:.1f} | MACD Hist: {snap['macd_hist_5m']:.6f}
-- Nearest Support: ${snap['support']:.4f} ({snap['dist_to_sup_pct']}% away)
+- 5M VWAP: ${snap['vwap_5m']:.4f} (Price is {snap['vwap_pos']} VWAP) - 1M Buy Volume Pressure: {snap['flow_1m']['buy_pressure_pct']}\% \vert{} 1M EMA: {snap['flow_1m']['ema_1m_dir']} - BTC 5m Leader: {snap['btc']['bias']} ({snap['btc']['chg_15m']:+.2f}\%) - 30-Min Volatility Range: {snap['range_30m_pct']}\% (Tight Chop: {snap['is_tight_chop']}) \vert{} ADX: {snap['adx_5m']} - 5M RSI: {snap['rsi_5m']:.1f} \vert{} MACD Hist: {snap['macd_hist_5m']:.6f} - Nearest Support:${snap['support']:.4f} ({snap['dist_to_sup_pct']}% away)
 - Nearest Resistance: ${snap['resistance']:.4f} ({snap['dist_to_res_pct']}% away)
 - Trap Warning: {snap['trap_warning']}
 - FVG (5m): Bull {snap['bull_fvg']} | Bear {snap['bear_fvg']} ({snap['fvg_bias']})
@@ -428,31 +415,49 @@ Return ONLY valid JSON:
   "reason": "1-2 short sentences in simple Romanized Hindi mentioning trend, VWAP/S-R distance, and 1m pressure"
 }}
 """
-    try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-            ),
-        )
-        result = json.loads(response.text.strip())
-        direction = "UP" if str(result.get("direction", "")).upper() == "UP" else "DOWN"
-        return {
-            "direction": direction,
-            "confidence": int(result.get("confidence", 65)),
-            "reason": str(result.get("reason", "15m trend, VWAP aur 1m orderflow ke base par signal.")),
-            "source": f"Gemini AI ({GEMINI_MODEL})",
-        }
-    except Exception as e:
-        return {
-            "direction": snap["tech_direction"],
-            "confidence": 60,
-            "reason": f"Gemini fallback ({type(e).__name__}) - Anti-Trap Quant bias use hua.",
-            "source": "Quant Fallback",
-        }
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    # 3 attempts on primary model (2s, 4s wait), then 1 attempt on backup model
+    attempt_plan = [
+        (PRIMARY_GEMINI_MODEL, 2),
+        (PRIMARY_GEMINI_MODEL, 4),
+        (PRIMARY_GEMINI_MODEL, 2),
+        (BACKUP_GEMINI_MODEL, 0),
+    ]
+    last_err = None
+
+    for idx, (model_name, wait_sec) in enumerate(attempt_plan, start=1):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw_text = (response.text or "").strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.strip("`").replace("json", "", 1).strip()
+            result = json.loads(raw_text)
+            direction = "UP" if str(result.get("direction", "")).upper() == "UP" else "DOWN"
+            return {
+                "direction": direction,
+                "confidence": int(result.get("confidence", 65)),
+                "reason": str(result.get("reason", "15m trend, VWAP aur 1m orderflow ke base par signal.")),
+                "source": f"Gemini AI ({model_name})",
+            }
+        except Exception as e:
+            last_err = e
+            print(f"[Gemini Attempt {idx} | {model_name}] Error: {type(e).__name__}: {e}", flush=True)
+            if wait_sec > 0:
+                time.sleep(wait_sec)
+
+    return {
+        "direction": snap["tech_direction"],
+        "confidence": 60,
+        "reason": f"Gemini retry fallback ({type(last_err).__name__}) - Anti-Trap Quant bias use hua.",
+        "source": "Quant Fallback",
+    }
 
 
 # ================= STRICT A+ TRADE FILTER =================
@@ -499,7 +504,7 @@ def evaluate_trade_action(final_dir, ai_agrees, snap):
 def evaluate_previous_signal(df_1m, current_live_usd):
     prev = SESSION_STATS["last_signal"]
     if not prev:
-        return "First Signal (v3 Tracking Started)"
+        return "First Signal (v3.1 Tracking Started)"
 
     recent = df_1m.tail(15)
     high_15m = float(recent["high"].max())
@@ -589,7 +594,7 @@ def generate_signal():
     bear_fvg_txt = f"${snap['bear_fvg'][0]:.4f}-${snap['bear_fvg'][1]:.4f}" if snap["bear_fvg"] else "None"
 
     return (
-        f"CoinDCX XRP Futures | Pro 15m v3\n"
+        f"CoinDCX XRP Futures | Pro 15m v3.1\n"
         f"Time: {now_ist}\n"
         f"{prev_result_line}\n"
         f"------------------------------------\n"
@@ -617,14 +622,14 @@ def send_telegram(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("[Warning] TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID missing hai.", flush=True)
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TELEGRAM_BOT_TOKEN}/sendMessage"
     resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message}, timeout=15)
     if not resp.ok:
         print(f"[Telegram Error {resp.status_code}] {resp.text}", flush=True)
 
 
 def bot_loop():
-    print("XRP Futures Pro 15m Signal Loop (v3 Anti-Trap) start ho gaya hai...", flush=True)
+    print("XRP Futures Pro 15m Signal Loop (v3.1 Auto-Retry) start ho gaya hai...", flush=True)
     while True:
         start_t = time.time()
         try:
@@ -641,4 +646,5 @@ if __name__ == "__main__":
     worker.start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, use_reloader=False)
+
 
